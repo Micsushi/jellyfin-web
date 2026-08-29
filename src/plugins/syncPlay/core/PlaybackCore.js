@@ -24,6 +24,8 @@ class PlaybackCore {
         this.playerIsBuffering = false;
 
         this.lastCommand = null; // Last scheduled playback command, might not be the latest one.
+        this.commandGeneration = 0;
+        this.syncSeekGeneration = null;
         this.scheduledCommandTimeout = null;
         this.syncTimeout = null;
 
@@ -80,6 +82,8 @@ class PlaybackCore {
      * Called by player wrapper when playback stops.
      */
     onPlaybackStop(stopInfo) {
+        this.commandGeneration++;
+        this.syncSeekGeneration = null;
         this.lastCommand = null;
         Events.trigger(this.manager, 'playbackstop', [stopInfo]);
     }
@@ -104,6 +108,9 @@ class PlaybackCore {
      * @param {Object} timeUpdateData The time update data.
      */
     onTimeUpdate(event, timeUpdateData) {
+        if (this.syncEnabled) {
+            this.ensurePlaybackRate();
+        }
         this.syncPlaybackTime(timeUpdateData);
         Events.trigger(this.manager, 'timeupdate', [event, timeUpdateData]);
     }
@@ -113,7 +120,10 @@ class PlaybackCore {
      */
     onReady() {
         this.playerIsBuffering = false;
-        this.sendBufferingRequest(false);
+        this.ensurePlaybackRate();
+        if (this.syncSeekGeneration === null) {
+            this.sendBufferingRequest(false, this.commandGeneration);
+        }
         Events.trigger(this.manager, 'ready');
     }
 
@@ -122,19 +132,21 @@ class PlaybackCore {
      */
     onBuffering() {
         this.playerIsBuffering = true;
-        this.sendBufferingRequest(true);
+        this.sendBufferingRequest(true, this.commandGeneration);
         Events.trigger(this.manager, 'buffering');
     }
 
     /**
      * Sends a buffering request to the server.
      * @param {boolean} isBuffering Whether this client is buffering or not.
+     * @param {number} expectedGeneration The command generation that produced this state.
      */
-    async sendBufferingRequest(isBuffering = true) {
+    async sendBufferingRequest(isBuffering = true, expectedGeneration = this.commandGeneration) {
         const playerWrapper = this.manager.getPlayerWrapper();
         const currentPosition = (playerWrapper.currentTimeAsync ?
             await playerWrapper.currentTimeAsync() :
             playerWrapper.currentTime());
+        if (!this.isCurrentCommand(expectedGeneration)) return;
         const currentPositionTicks = Math.round(currentPosition * Helper.TicksPerMillisecond);
         const isPlaying = playerWrapper.isPlaying();
 
@@ -166,6 +178,15 @@ class PlaybackCore {
     }
 
     /**
+     * Checks whether an asynchronous callback still belongs to the latest command.
+     * @param {number} generation The captured command generation.
+     * @returns {boolean} Whether the command is still current.
+     */
+    isCurrentCommand(generation) {
+        return generation === this.commandGeneration;
+    }
+
+    /**
      * Applies a command and checks the playback state if a duplicate command is received.
      * @param {Object} command The playback command.
      */
@@ -177,75 +198,29 @@ class PlaybackCore {
             && this.lastCommand.Command === command.Command
             && this.lastCommand.PlaylistItemId === command.PlaylistItemId
         ) {
-            // Duplicate command found, check playback state and correct if needed.
-            console.debug('SyncPlay applyCommand: duplicate command received!', command);
-
-            // Determine if past command or future one.
-            const currentTime = new Date();
-            const whenLocal = this.timeSyncCore.remoteDateToLocal(command.When);
-            if (whenLocal > currentTime) {
-                // Command should be already scheduled, not much we can do.
-                // TODO: should re-apply or just drop?
-                console.debug('SyncPlay applyCommand: command already scheduled.', command);
-                return;
+            if (command.Command === 'Seek' && this.syncSeekGeneration === null) {
+                console.debug('SyncPlay applyCommand: retrying completed or timed-out seek at the exact target.', command);
+                this.commandGeneration++;
+                this.scheduleSeek(command.When, command.PositionTicks);
+            } else if (command.Command === 'Seek') {
+                console.debug('SyncPlay applyCommand: duplicate seek ignored while the target is already loading.', command);
             } else {
-                // Check if playback state matches requested command.
-                const playerWrapper = this.manager.getPlayerWrapper();
-                const currentPositionTicks = Math.round((playerWrapper.currentTimeAsync ?
-                    await playerWrapper.currentTimeAsync() :
-                    playerWrapper.currentTime()) * Helper.TicksPerMillisecond);
-                const isPlaying = playerWrapper.isPlaying();
-
-                switch (command.Command) {
-                    case 'Unpause':
-                        // Check playback state only, as position ticks will be corrected by sync.
-                        if (!isPlaying) {
-                            this.scheduleUnpause(command.When, command.PositionTicks);
-                        }
-                        break;
-                    case 'Pause':
-                        // FIXME: check range instead of fixed value for ticks.
-                        if (isPlaying || currentPositionTicks !== command.PositionTicks) {
-                            this.schedulePause(command.When, command.PositionTicks);
-                        }
-                        break;
-                    case 'Stop':
-                        if (isPlaying) {
-                            this.scheduleStop(command.When);
-                        }
-                        break;
-                    case 'Seek':
-                        // During seek, playback is paused.
-                        // FIXME: check range instead of fixed value for ticks.
-                        if (isPlaying || currentPositionTicks !== command.PositionTicks) {
-                            // Account for player imperfections, we got half a second of tollerance we can play with
-                            // (the server tollerates a range of values when client reports that is ready).
-                            const rangeWidth = 100; // In milliseconds.
-                            // eslint-disable-next-line sonarjs/pseudo-random
-                            const randomOffsetTicks = Math.round((Math.random() - 0.5) * rangeWidth) * Helper.TicksPerMillisecond;
-                            this.scheduleSeek(command.When, command.PositionTicks + randomOffsetTicks);
-                            console.debug('SyncPlay applyCommand: adding random offset to force seek:', randomOffsetTicks, command);
-                        } else {
-                            // All done, I guess?
-                            this.sendBufferingRequest(false);
-                        }
-                        break;
-                    default:
-                        console.error('SyncPlay applyCommand: command is not recognised:', command);
-                        break;
-                }
-
-                // All done.
-                return;
+                console.debug('SyncPlay applyCommand: duplicate command ignored.', command);
             }
+            return;
         }
 
         // Applying command.
+        this.commandGeneration++;
         this.lastCommand = command;
 
         // Ignore if remote player has local SyncPlay manager.
         if (this.manager.isRemote()) {
             return;
+        }
+
+        if ('PlaybackRate' in command) {
+            this.localSetPlaybackRate(command.PlaybackRate);
         }
 
         switch (command.Command) {
@@ -274,6 +249,7 @@ class PlaybackCore {
      */
     async scheduleUnpause(playAtTime, positionTicks) {
         this.clearScheduledCommand();
+        const commandGeneration = this.commandGeneration;
         const enableSyncTimeout = this.maxDelaySpeedToSync / 2.0;
         const currentTime = new Date();
         const playAtTimeLocal = this.timeSyncCore.remoteDateToLocal(playAtTime);
@@ -292,10 +268,12 @@ class PlaybackCore {
             }
 
             this.scheduledCommandTimeout = setTimeout(() => {
+                if (!this.isCurrentCommand(commandGeneration)) return;
                 this.localUnpause();
                 Events.trigger(this.manager, 'notify-osd', ['unpause']);
 
                 this.syncTimeout = setTimeout(() => {
+                    if (!this.isCurrentCommand(commandGeneration)) return;
                     this.syncEnabled = true;
                 }, enableSyncTimeout);
             }, playTimeout);
@@ -305,6 +283,7 @@ class PlaybackCore {
             // Group playback already started.
             const serverPositionTicks = this.estimateCurrentTicks(positionTicks, playAtTime);
             Helper.waitForEventOnce(this.manager, 'unpause').then(() => {
+                if (!this.isCurrentCommand(commandGeneration)) return;
                 this.localSeek(serverPositionTicks);
             });
             this.localUnpause();
@@ -313,6 +292,7 @@ class PlaybackCore {
             }, 100);
 
             this.syncTimeout = setTimeout(() => {
+                if (!this.isCurrentCommand(commandGeneration)) return;
                 this.syncEnabled = true;
             }, enableSyncTimeout);
 
@@ -327,13 +307,17 @@ class PlaybackCore {
      */
     schedulePause(pauseAtTime, positionTicks) {
         this.clearScheduledCommand();
+        const commandGeneration = this.commandGeneration;
         const currentTime = new Date();
         const pauseAtTimeLocal = this.timeSyncCore.remoteDateToLocal(pauseAtTime);
 
         const callback = () => {
+            if (!this.isCurrentCommand(commandGeneration)) return;
             Helper.waitForEventOnce(this.manager, 'pause', Helper.WaitForPlayerEventTimeout).then(() => {
+                if (!this.isCurrentCommand(commandGeneration)) return;
                 this.localSeek(positionTicks);
             }).catch(() => {
+                if (!this.isCurrentCommand(commandGeneration)) return;
                 // Player was already paused, seeking.
                 this.localSeek(positionTicks);
             });
@@ -357,10 +341,12 @@ class PlaybackCore {
      */
     scheduleStop(stopAtTime) {
         this.clearScheduledCommand();
+        const commandGeneration = this.commandGeneration;
         const currentTime = new Date();
         const stopAtTimeLocal = this.timeSyncCore.remoteDateToLocal(stopAtTime);
 
         const callback = () => {
+            if (!this.isCurrentCommand(commandGeneration)) return;
             this.localStop();
         };
 
@@ -382,19 +368,29 @@ class PlaybackCore {
      */
     scheduleSeek(seekAtTime, positionTicks) {
         this.clearScheduledCommand();
+        const commandGeneration = this.commandGeneration;
         const currentTime = new Date();
         const seekAtTimeLocal = this.timeSyncCore.remoteDateToLocal(seekAtTime);
 
         const callback = () => {
-            this.localUnpause();
+            if (!this.isCurrentCommand(commandGeneration)) return;
+            this.syncSeekGeneration = commandGeneration;
+            this.manager.showSyncIcon('Waiting for all devices');
+            this.localPause();
             this.localSeek(positionTicks);
+            this.localUnpause();
 
             Helper.waitForEventOnce(this.manager, 'ready', Helper.WaitForEventDefaultTimeout).then(() => {
+                if (!this.isCurrentCommand(commandGeneration)) return;
+
                 this.localPause();
-                this.sendBufferingRequest(false);
+                this.syncSeekGeneration = null;
+                this.sendBufferingRequest(false, commandGeneration);
             }).catch((error) => {
+                if (!this.isCurrentCommand(commandGeneration)) return;
                 console.error(`Timed out while waiting for 'ready' event! Seeking to ${positionTicks}.`, error);
                 this.localSeek(positionTicks);
+                this.syncSeekGeneration = null;
             });
         };
 
@@ -417,9 +413,10 @@ class PlaybackCore {
         clearTimeout(this.syncTimeout);
 
         this.syncEnabled = false;
+        this.syncSeekGeneration = null;
         const playerWrapper = this.manager.getPlayerWrapper();
         if (playerWrapper.hasPlaybackRate()) {
-            playerWrapper.setPlaybackRate(1.0);
+            this.localSetPlaybackRate(this.lastCommand?.PlaybackRate ?? 1);
         }
 
         this.manager.clearSyncIcon();
@@ -468,6 +465,39 @@ class PlaybackCore {
     }
 
     /**
+     * Changes the local player rate without creating another SyncPlay request.
+     * @param {number} playbackRate The shared playback rate.
+     * @returns {unknown} The player result.
+     */
+    localSetPlaybackRate(playbackRate) {
+        if (!this.manager.isPlaybackActive()) {
+            console.debug('SyncPlay localSetPlaybackRate: no active player!');
+            return;
+        }
+
+        const playerWrapper = this.manager.getPlayerWrapper();
+        return playerWrapper.localSetPlaybackRate(playbackRate);
+    }
+
+    /**
+     * Restores the authoritative group rate after a player replacement or reset.
+     * @returns {unknown} The player result when a correction is required.
+     */
+    ensurePlaybackRate() {
+        const playbackRate = this.lastCommand?.PlaybackRate;
+        if (!Number.isFinite(playbackRate) || !this.manager.isPlaybackActive()) return;
+
+        const playerWrapper = this.manager.getPlayerWrapper();
+        if (!playerWrapper.hasPlaybackRate()) return;
+
+        const currentPlaybackRate = playerWrapper.getPlaybackRate();
+        if (Number.isFinite(currentPlaybackRate) && Math.abs(currentPlaybackRate - playbackRate) < 0.001) return;
+
+        console.warn('SyncPlay correcting local playback rate:', currentPlaybackRate, playbackRate);
+        return playerWrapper.localSetPlaybackRate(playbackRate);
+    }
+
+    /**
      * Stops the local player.
      */
     localStop() {
@@ -489,7 +519,8 @@ class PlaybackCore {
      */
     estimateCurrentTicks(ticks, when, currentTime = new Date()) {
         const remoteTime = this.timeSyncCore.localDateToRemote(currentTime);
-        return ticks + (remoteTime.getTime() - when.getTime()) * Helper.TicksPerMillisecond;
+        const playbackRate = this.lastCommand?.PlaybackRate ?? 1;
+        return ticks + (remoteTime.getTime() - when.getTime()) * playbackRate * Helper.TicksPerMillisecond;
     }
 
     /**
@@ -528,6 +559,7 @@ class PlaybackCore {
         if (lastCommand.PlaylistItemId !== currentPlaylistItem) return;
 
         const { currentTime, currentPosition } = timeUpdateData;
+        const playbackRate = lastCommand.PlaybackRate ?? 1;
 
         // Get current PositionTicks.
         const currentPositionTicks = currentPosition * Helper.TicksPerMillisecond;
@@ -551,11 +583,12 @@ class PlaybackCore {
         const playerWrapper = this.manager.getPlayerWrapper();
 
         if (this.syncEnabled && this.enableSyncCorrection) {
+            const clampedPlaybackRate = Math.max(1, playbackRate);
             const absDiffMillis = Math.abs(diffMillis);
             // TODO: SpeedToSync sounds bad on songs.
             // TODO: SpeedToSync is failing on Safari (Mojave); even if playbackRate is supported, some delay seems to exist.
             // TODO: both SpeedToSync and SpeedToSync seem to have a hard time keeping up on Android Chrome as well.
-            if (playerWrapper.hasPlaybackRate() && this.useSpeedToSync && absDiffMillis >= this.minDelaySpeedToSync && absDiffMillis < this.maxDelaySpeedToSync) {
+            if (playerWrapper.hasPlaybackRate() && playbackRate === 1 && this.useSpeedToSync && absDiffMillis >= this.minDelaySpeedToSync && absDiffMillis < this.maxDelaySpeedToSync) {
                 // Fix negative speed when client is ahead of time more than speedToSyncTime.
                 const MinSpeed = 0.2;
                 if (diffMillis <= -speedToSyncTime * MinSpeed) {
@@ -569,19 +602,19 @@ class PlaybackCore {
                     console.error('SyncPlay error: speed should not be negative!', speed, diffMillis, speedToSyncTime);
                 }
 
-                playerWrapper.setPlaybackRate(speed);
+                this.localSetPlaybackRate(speed);
                 this.syncEnabled = false;
                 this.syncAttempts++;
                 this.manager.showSyncIcon(`SpeedToSync (x${speed.toFixed(2)})`);
 
                 this.syncTimeout = setTimeout(() => {
-                    playerWrapper.setPlaybackRate(1.0);
+                    this.localSetPlaybackRate(playbackRate);
                     this.syncEnabled = true;
                     this.manager.clearSyncIcon();
                 }, speedToSyncTime);
 
                 console.log('SyncPlay SpeedToSync', speed);
-            } else if (this.useSkipToSync && absDiffMillis >= this.minDelaySkipToSync) {
+            } else if ((this.useSkipToSync || (this.useSpeedToSync && playbackRate !== 1)) && absDiffMillis >= this.minDelaySkipToSync * clampedPlaybackRate) {
                 // SkipToSync strategy.
                 this.localSeek(serverPositionTicks);
                 this.syncEnabled = false;

@@ -64,6 +64,26 @@ class Controller {
     }
 
     /**
+     * Sets the shared playback rate in the SyncPlay group.
+     * @param {number|string} playbackRate The requested playback rate.
+     * @returns {Promise<unknown>} The API request.
+     */
+    setPlaybackRate(playbackRate) {
+        const apiClient = this.manager.getApiClient();
+        const normalizedRate = Number.parseFloat(playbackRate);
+        if (!Number.isFinite(normalizedRate)) {
+            return Promise.reject(new TypeError('Playback rate must be a finite number.'));
+        }
+
+        return apiClient.ajax({
+            type: 'POST',
+            data: JSON.stringify({ PlaybackRate: normalizedRate }),
+            url: apiClient.getUrl('SyncPlay/SetPlaybackRate'),
+            contentType: 'application/json'
+        });
+    }
+
+    /**
      * Starts playback in SyncPlay group.
      * @param {Object} options The play data.
      */

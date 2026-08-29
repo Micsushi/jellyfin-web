@@ -86,8 +86,13 @@ class GroupSelectionMenu {
 
                 actionsheet.show(menuOptions).then(function (id) {
                     if (id == 'new-group') {
+                        const savedPlaybackRate = Number.parseFloat(
+                            sessionStorage.getItem('playbackRateSpeed') ?? '1'
+                        );
+                        const startingPlaybackRate = Number.isFinite(savedPlaybackRate) ? savedPlaybackRate : 1;
                         apiClient.createSyncPlayGroup({
-                            GroupName: globalize.translate('SyncPlayGroupDefaultTitle', user.localUser.Name)
+                            GroupName: globalize.translate('SyncPlayGroupDefaultTitle', user.localUser.Name),
+                            StartingPlaybackRate: startingPlaybackRate
                         });
                     } else if (id) {
                         apiClient.joinSyncPlayGroup({

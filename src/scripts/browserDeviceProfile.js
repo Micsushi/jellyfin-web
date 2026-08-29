@@ -132,6 +132,12 @@ function supportsEac3(videoTestElement) {
         return true;
     }
 
+    // Desktop Chromium can advertise EAC3 even when its audio pipeline is silent.
+    // Force Jellyfin to transcode it to AAC for reliable browser playback.
+    if ((browser.chrome || browser.edgeChromium) && !browser.android) {
+        return false;
+    }
+
     // iPhones 5c and older and old model iPads do not support AC-3/E-AC-3
     // These models can only run iOS 10.x or lower
     if (browser.iOS && browser.iOSVersion < 11) {

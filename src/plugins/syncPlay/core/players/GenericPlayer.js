@@ -203,6 +203,15 @@ class GenericPlayer {
     }
 
     /**
+     * Sets the player's local playback rate without creating another group request.
+     * @param {number} playbackRate The new playback rate.
+     */
+    // eslint-disable-next-line @typescript-eslint/no-unused-vars
+    localSetPlaybackRate(playbackRate) {
+        // Override
+    }
+
+    /**
      * Stops the player.
      */
     localStop() {
